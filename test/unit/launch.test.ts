@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { launchProgram, isShellSafe, msysToWindowsPath, SIGNAL_EXIT_CODES } from '../../src/launch/launch.js'
+import { launchProgram, isShellSafe, isWindowsAppsPath, msysToWindowsPath, SIGNAL_EXIT_CODES } from '../../src/launch/launch.js'
 import { DaMcpError } from '../../src/errors.js'
 import { initConfig, resetConfig } from '../../src/config.js'
 
@@ -275,4 +275,186 @@ describe('launchProgram — detached default behavior', () => {
     expect(code).toBe(143)
     expect(handle.killed).toBe(true)
   })
+})
+
+// ---- isWindowsAppsPath (issue #30 — UWP launch regression) -----------------
+
+describe('isWindowsAppsPath', () => {
+  const WIN_SEP = String.fromCharCode(92) // '\\'
+
+  // The function is a no-op on non-Windows platforms, so on macOS/Linux all
+  // the positive-path assertions are skipped. The negative-path assertions
+  // (returns false on non-Windows for ANY input) still apply universally.
+  it('returns false on non-Windows regardless of input', () => {
+    if (process.platform !== 'win32') {
+      expect(isWindowsAppsPath('C:\\Program Files\\WindowsApps\\Microsoft.Paint_11.2605.71.0_x64__8wekyb3d8bbwe\\PaintApp\\mspaint.exe')).toBe(false)
+      expect(isWindowsAppsPath('/usr/local/bin/mspaint')).toBe(false)
+      expect(isWindowsAppsPath('')).toBe(false)
+    }
+  })
+
+  it('returns true for system-wide WindowsApps paths (issue #30)', () => {
+    if (process.platform === 'win32') {
+      expect(isWindowsAppsPath(
+        'C:\\Program Files\\WindowsApps\\Microsoft.Paint_11.2605.71.0_x64__8wekyb3d8bbwe\\PaintApp\\mspaint.exe',
+      )).toBe(true)
+      expect(isWindowsAppsPath(
+        'C:\\Program Files\\WindowsApps\\Microsoft.MicrosoftEdge_8wekyb3d8bbwe\\MicrosoftEdge.exe',
+      )).toBe(true)
+    }
+  })
+
+  it('returns true for user-profile reparse-stub WindowsApps paths', () => {
+    if (process.platform === 'win32') {
+      // mspaint.exe resolves to this stub under user profile on Windows 11
+      // when launched via PATH lookup (Get-Command mspaint / `where mspaint`).
+      const userProfile = process.env['USERPROFILE'] ?? `C:\\Users\\${process.env['USERNAME'] ?? 'user'}`
+      const stub = `${userProfile}\\AppData\\Local\\Microsoft\\WindowsApps\\mspaint.exe`
+      expect(isWindowsAppsPath(stub)).toBe(true)
+    }
+  })
+
+  it('returns false for non-WindowsApps Win32 binaries', () => {
+    if (process.platform === 'win32') {
+      expect(isWindowsAppsPath('C:\\Windows\\System32\\notepad.exe')).toBe(false)
+      expect(isWindowsAppsPath('C:\\Windows\\System32\\cmd.exe')).toBe(false)
+      expect(isWindowsAppsPath('C:\\Program Files\\Git\\bin\\git.exe')).toBe(false)
+      expect(isWindowsAppsPath('C:\\Users\\user\\AppData\\Local\\Programs\\SomeTool\\tool.exe')).toBe(false)
+    }
+  })
+
+  it('is case-insensitive on the directory component', () => {
+    if (process.platform === 'win32') {
+      expect(isWindowsAppsPath('c:\\PROGRAM FILES\\WINDOWSAPPS\\Microsoft.Paint_11.2605.71.0_x64__8wekyb3d8bbwe\\PaintApp\\mspaint.exe')).toBe(true)
+      expect(isWindowsAppsPath('C:\\Program Files\\windowsapps\\Microsoft.Paint_11.2605.71.0_x64__8wekyb3d8bbwe\\PaintApp\\mspaint.exe')).toBe(true)
+    }
+  })
+
+  it('accepts forward-slash separators (mixed-case inputs)', () => {
+    if (process.platform === 'win32') {
+      expect(isWindowsAppsPath('C:/Program Files/WindowsApps/Microsoft.Paint_11.2605.71.0_x64__8wekyb3d8bbwe/PaintApp/mspaint.exe')).toBe(true)
+    }
+  })
+
+  it('returns false when "windowsapps" appears only as a file-name substring, not a directory', () => {
+    // Regression guard: must match the directory component, not arbitrary
+    // substring matches (e.g. a folder named "mywindowsappsbackup").
+    if (process.platform === 'win32') {
+      expect(isWindowsAppsPath('C:\\Users\\user\\Documents\\mywindowsappsbackup\\file.exe')).toBe(false)
+      expect(isWindowsAppsPath(`C:\\WindowsApps\\${WIN_SEP}file.exe`)).toBe(true)
+    }
+  })
+
+  it('returns false for empty input', () => {
+    if (process.platform === 'win32') {
+      expect(isWindowsAppsPath('')).toBe(false)
+    }
+  })
+})
+
+// ---- launchProgram — UWP / WindowsApps dispatch (issue #30) ----------------
+
+describe('launchProgram — WindowsApps UWP dispatch', () => {
+  // These tests gate on the local environment: Windows only, and the
+  // mspaint.exe stub must actually be reachable via PATH on the host.
+  // On macOS/Linux the whole describe is skipped — the function still
+  // goes through `resolveProgram` for the PATH lookup but the WindowsApps
+  // branch is never taken.
+  const isWin = process.platform === 'win32'
+
+  // existsSync returns false on WindowsApps reparse stubs because the OS
+  // reports EACCES for stat(). accessSync(F_OK) is the correct probe (it
+  // checks existence without reading). Reproduce the production resolve
+  // path here so we don't skip the test on hosts that DO have mspaint
+  // installed but failed the over-strict existenceSync check.
+  let mspaintAvailable = false
+  if (isWin) {
+    const { accessSync, constants } = require('node:fs') as typeof import('node:fs')
+    const PATH = (process.env['PATH'] ?? '').split(';')
+    const WIN = String.fromCharCode(92) // '\\'
+    const PATHEXT = (process.env['PATHEXT'] ?? '.EXE;.CMD;.BAT;.COM').split(';')
+    outer: for (const dir of PATH) {
+      if (!dir) continue
+      for (const ext of ['', ...PATHEXT]) {
+        const candidate = dir + WIN + 'mspaint' + ext
+        try {
+          accessSync(candidate, constants.F_OK)
+          mspaintAvailable = true
+          break outer
+        } catch {
+          // not present or EACCES — try next
+        }
+      }
+    }
+  }
+
+  it.skipIf(!mspaintAvailable)(
+    'routes mspaint.exe (reparse stub) through ShellExecute — pid:null, process stays alive',
+    async () => {
+      // Regression for issue #30: before the fix, this launch returned a real
+      // PID (from spawn()) but the process exited within ~1s because AppX
+      // activation never happened. After the fix, the launch goes through
+      // ShellExecuteExW (via the `open` package) and the process stays alive.
+      const handle = await launchProgram(['mspaint'])
+      // pid is null: the open() route is fire-and-forget (matches launchUrl).
+      expect(handle.pid).toBeNull()
+      expect(handle.killed).toBe(false)
+      // exited resolves immediately with 0 (matches launchUrl semantics).
+      const code = await handle.exited
+      expect(code).toBe(0)
+
+      // Verify the spawned process actually exists and is mspaint.
+      // PowerShell's Get-CimInstance does NOT see the reparse stub at
+      // C:\Users\...\AppData\Local\Microsoft\WindowsApps\mspaint.exe — it
+      // sees the AppX package path. The Win32_Process.Name filter is the
+      // stable identifier ("mspaint.exe" regardless of which path it was
+      // launched from).
+      const list = spawnSync('powershell.exe', [
+        '-NoProfile',
+        '-Command',
+        "Get-CimInstance Win32_Process -Filter \"Name = 'mspaint.exe'\" | Select-Object -ExpandProperty ProcessId",
+      ], { encoding: 'utf8', shell: false })
+      const pids = (list.stdout ?? '')
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter((s) => /^\d+$/.test(s))
+      expect(pids.length).toBeGreaterThan(0)
+
+      // Cleanup: kill any mspaint instances we just spawned so the test
+      // environment stays clean for subsequent runs.
+      for (const pid of pids) {
+        spawnSync('powershell.exe', [
+          '-NoProfile',
+          '-Command',
+          `Stop-Process -Id ${pid} -Force -ErrorAction SilentlyContinue`,
+        ], { shell: false })
+      }
+    },
+    20000,
+  )
+
+  it.skipIf(!isWin)(
+    'still uses spawn() for non-WindowsApps Win32 binaries (no regression)',
+    async () => {
+      // Sanity: notepad.exe is NOT under WindowsApps, so it must take the
+      // original spawn() code path. We can't easily assert "spawn() was
+      // called" without mocking, but we can assert the handle shape is the
+      // non-fire-and-forget variant: pid is a number, not null.
+      const notepadPath = 'C:\\Windows\\System32\\notepad.exe'
+      if (!existsSync(notepadPath)) return
+      const handle = await launchProgram([notepadPath])
+      expect(typeof handle.pid).toBe('number')
+      expect(handle.pid).not.toBeNull()
+      expect(handle.pid).toBeGreaterThan(0)
+      // Cleanup — notepad opens a real window; close it via taskkill.
+      if (handle.pid !== null) {
+        spawnSync('powershell.exe', [
+          '-NoProfile',
+          '-Command',
+          `Stop-Process -Id ${handle.pid} -Force -ErrorAction SilentlyContinue`,
+        ], { shell: false })
+      }
+    },
+    15000,
+  )
 })

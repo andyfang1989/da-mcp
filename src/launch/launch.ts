@@ -212,8 +212,10 @@ function resolveProgram(program: string): string {
  * Windows 11) are reparse points that may report EACCES or be invisible to
  * F_OK from non-Store-aware callers. The user's resolution path is then
  * expected to fall through to the next PATH entry or fail with ENOENT —
- * which is correct behaviour, not a bug here. Such apps need to be launched
- * via the ShellExecute / `start` API rather than spawn().
+ * which is correct behaviour, not a bug here. Detection of WindowsApps
+ * paths is performed post-resolution in `launchProgram` (see
+ * `isWindowsAppsPath` + `launchViaShellExecute`); the check here only
+ * covers resolution, not launch dispatch.
  *
  * Exported for unit tests; not part of the public launch API.
  */
@@ -258,6 +260,87 @@ function toNodeStdio(s: LaunchOpts['stdio']): import('node:child_process').Stdio
   return [...s] as import('node:child_process').StdioOptions
 }
 
+/**
+ * Returns `true` if `p` is a path under a WindowsApps directory.
+ *
+ * Microsoft Store apps on Windows 11+ live in two locations:
+ *   - System-wide package: C:\Program Files\WindowsApps\<package>\...
+ *   - User-scoped reparse stub: C:\Users\<user>\AppData\Local\Microsoft\WindowsApps\<exe>
+ *
+ * The user-scoped directory holds REPARSE-POINT STUBS that resolve through
+ * AppX activation. `CreateProcessW` on a stub launches a child process that
+ * fails to acquire AppX context and exits silently within ~1 second.
+ *
+ * To launch these apps correctly, callers MUST go through `ShellExecuteExW`
+ * (or `cmd /c start`), which is what `launchViaShellExecute` does. Detection
+ * is case-insensitive on the directory component and accepts both backslash
+ * and forward slash separators. Returns `false` on non-Windows platforms.
+ *
+ * Exported for unit tests; not part of the public launch API.
+ */
+export function isWindowsAppsPath(p: string): boolean {
+  if (process.platform !== 'win32') return false
+  // Normalize separators + case for substring check. We don't resolve() the
+  // path here — the caller already has a fully-resolved absolute path from
+  // resolveProgram, and resolving again would just add work.
+  const norm = p.toLowerCase().replace(/\//g, String.fromCharCode(92)) // '\\'
+  return norm.includes(String.fromCharCode(92) + 'windowsapps' + String.fromCharCode(92))
+}
+
+/**
+ * Launch a program via ShellExecuteExW (Windows only).
+ *
+ * Use this for paths under WindowsApps where `CreateProcessW` would create a
+ * child process that exits silently because AppX activation context is not
+ * established. ShellExecuteExW goes through the AppX activation factory,
+ * which is required for UWP apps (mspaint, msedge, etc.).
+ *
+ * Implemented via the `open` package, which on Windows shells out to
+ * `cmd /s /c start "" /b <target> <args...>` with `windowsVerbatimArguments`.
+ * That command line invokes ShellExecuteExW internally and establishes the
+ * activation context that spawn() cannot.
+ *
+ * Returns a fire-and-forget `SpawnHandle` (pid:null) — `open()` returns the
+ * intermediate cmd.exe child process, which is NOT the spawned UWP app and
+ * which exits within milliseconds. We do not expose that transient PID
+ * because it would be misleading. `kill()` is a no-op; callers that need to
+ * terminate the spawned UWP app should use `taskkill /im <name>.exe` via a
+ * separate `da_launch`, or `da_window_list` + a window-close gesture.
+ */
+async function launchViaShellExecute(
+  resolvedPath: string,
+  args: readonly string[],
+): Promise<SpawnHandle> {
+  const openMod = await import('open')
+  try {
+    // `app.arguments` is the package-blessed way to forward argv tail.
+    // `name` is set to the target so the same ShellExecute handler picks
+    // it up; passing both name + target is the supported pattern when the
+    // target IS the executable (as opposed to opening a file with a
+    // different app).
+    await openMod.default(resolvedPath, {
+      app: { name: resolvedPath, arguments: [...args] },
+    })
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    throw new DaMcpError(
+      'NATIVE_FAILED',
+      `ShellExecuteExW failed for ${resolvedPath}: ${msg}`,
+      err,
+    )
+  }
+  return {
+    pid: null,
+    killed: false,
+    exited: Promise.resolve(0),
+    kill: () => {
+      // No-op: see function-level JSDoc. The spawned UWP app is owned by
+      // the AppX runtime; ShellExecuteExW does not return a trackable
+      // process handle via the `open` API.
+    },
+  }
+}
+
 async function launchUrl(url: string): Promise<SpawnHandle> {
   const openMod = await import('open')
   const openFn = openMod.default
@@ -292,6 +375,16 @@ export async function launchProgram(
   }
 
   const resolvedPath = resolveProgram(head)
+
+  // WindowsApps Store-app stubs (e.g. mspaint.exe under
+  // %LOCALAPPDATA%\Microsoft\WindowsApps) need ShellExecuteExW for AppX
+  // activation. spawn() -> CreateProcessW on a reparse stub starts a
+  // process that exits silently within ~1s because the AppX context is
+  // never established — see issue #30 for full reproduction. Detected
+  // AFTER resolveProgram so PATH/PATHEXT matching still wins first.
+  if (isWindowsAppsPath(resolvedPath)) {
+    return launchViaShellExecute(resolvedPath, argv.slice(1))
+  }
 
   // Default-detached: da_launch is fire-and-forget; an agent that asks
   // "open mspaint" expects the app to stay open after the tool call returns.
