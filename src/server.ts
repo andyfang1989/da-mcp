@@ -22,6 +22,21 @@ import { DaMcpError, toDaMcpError, type ErrorCode } from './errors.js'
 import { initConfig, getConfig } from './config.js'
 import { getLogger } from './log.js'
 import { buildResultContent } from './server-result-content.js'
+import { withInputLock } from './input/lock.js'
+
+/** Tools that move the mouse, press keys or change focus: they run one at a time. */
+export const INPUT_TOOLS: ReadonlySet<string> = new Set([
+  'da_window_focus',
+  'da_move_mouse',
+  'da_click',
+  'da_click_text',
+  'da_double_click',
+  'da_drag',
+  'da_draw_path',
+  'da_scroll',
+  'da_type',
+  'da_key',
+])
 
 interface ErrorEnvelope {
   code: ErrorCode
@@ -117,10 +132,13 @@ export function createMcpServer(): McpServer {
   )
   for (const tool of ALL_TOOLS) {
     const inputSchema = asStandardSchema(tool.inputSchema)
+    const handler = INPUT_TOOLS.has(tool.name)
+      ? (input: unknown) => withInputLock(() => tool.handler(input))
+      : tool.handler
     const cb: ToolCallback<StandardSchemaWithJSON> = async (
       args: unknown,
       _ctx: ServerContext,
-    ) => wrapHandlerResult(tool.handler, args)
+    ) => wrapHandlerResult(handler, args)
     server.registerTool(
       tool.name,
       { description: tool.description, inputSchema },
