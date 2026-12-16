@@ -36,6 +36,8 @@ export interface Config {
   httpHost: string
   /** Override path for the auth token file. Empty = resolve at runtime. */
   tokenPath: string
+  /** DA_MCP_ALLOWED_CLIENTS as given: IPv4 addresses / CIDR blocks allowed to connect over HTTP. Empty = any client. */
+  allowedClients: string
 }
 
 const LOG_LEVELS: readonly LogLevel[] = ['trace', 'debug', 'info', 'warn', 'error']
@@ -149,6 +151,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const tokenPath =
     tokenPathRaw !== undefined && tokenPathRaw.length > 0 ? tokenPathRaw : ''
 
+  const allowedClients = env['DA_MCP_ALLOWED_CLIENTS'] ?? ''
+
   return {
     display,
     waylandDisplay,
@@ -163,6 +167,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     httpPort,
     httpHost,
     tokenPath,
+    allowedClients,
   }
 }
 

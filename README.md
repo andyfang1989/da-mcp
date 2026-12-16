@@ -287,6 +287,7 @@ Override defaults with env vars:
 - `DA_MCP_HTTP_HOST` — bind address (default `0.0.0.0` — LAN-reachable, token-gated); supports IPv4, IPv6 (`[::1]`), and hostname
 - `DA_MCP_PORT` — port (default `3000`)
 - `DA_MCP_TOKEN_PATH` — override token storage path
+- `DA_MCP_ALLOWED_CLIENTS` — comma-separated IPv4 addresses or CIDR blocks (`192.168.1.20,10.0.0.0/8`) that may connect; any other address gets `403` before the token is checked. Unset: any client, as before. A bad entry stops the server at start-up.
 
 The URL is a **bearer-style token** — anyone with the token can call tools (mouse, keyboard, screenshot, launch). Default `0.0.0.0` bind means the daemon is reachable from any host that can route to this machine (LAN, VPN, public IP). The token is the sole auth — its 256-bit entropy is unguessable, but treat it as a password: protect the token file, and rotate it (`token regenerate`) if it may have leaked. To restrict the bind to the loopback interface only, set `DA_MCP_HTTP_HOST=127.0.0.1` — the server prints a one-line confirmation at startup.
 

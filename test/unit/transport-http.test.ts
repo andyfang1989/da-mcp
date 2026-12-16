@@ -4,6 +4,7 @@ import { createServer } from 'node:http'
 import { McpServer, InMemoryTransport } from '@modelcontextprotocol/server'
 import type { CallToolResult } from '@modelcontextprotocol/server'
 import { startHttpServer, isLoopbackHost } from '../../src/transport/http.js'
+import { parseAllowedClients, isClientAllowed } from '../../src/transport/clients.js'
 import { DaMcpError } from '../../src/errors.js'
 
 const TOKEN = 'integration-test-token-abcdef1234567890123456789012'
@@ -203,6 +204,55 @@ describe('isLoopbackHost', () => {
 
   it('is case-sensitive (only lowercase "localhost" matches)', () => {
     expect(isLoopbackHost('LOCALHOST')).toBe(false)
+  })
+})
+
+describe('DA_MCP_ALLOWED_CLIENTS', () => {
+  it('is off when unset or empty', () => {
+    expect(parseAllowedClients('')).toBeNull()
+    expect(parseAllowedClients(' , ')).toBeNull()
+  })
+
+  it('matches a single address exactly', () => {
+    const list = parseAllowedClients('192.168.1.20')!
+    expect(isClientAllowed('192.168.1.20', list)).toBe(true)
+    expect(isClientAllowed('192.168.1.21', list)).toBe(false)
+  })
+
+  it('matches every address inside a CIDR block, and nothing outside it', () => {
+    const list = parseAllowedClients('10.0.0.0/8, 192.168.1.0/24')!
+    expect(isClientAllowed('10.1.2.3', list)).toBe(true)
+    expect(isClientAllowed('192.168.1.77', list)).toBe(true)
+    expect(isClientAllowed('11.0.0.1', list)).toBe(false)
+    expect(isClientAllowed('192.168.2.1', list)).toBe(false)
+  })
+
+  it('matches an IPv4-mapped IPv6 client as its IPv4 address', () => {
+    const list = parseAllowedClients('10.0.0.0/8')!
+    expect(isClientAllowed('::ffff:10.1.2.3', list)).toBe(true)
+    expect(isClientAllowed('::1', list)).toBe(false)
+    expect(isClientAllowed(undefined, list)).toBe(false)
+  })
+
+  it('refuses an entry that is not an address or a CIDR block', () => {
+    expect(() => parseAllowedClients('not-an-ip')).toThrow(DaMcpError)
+    expect(() => parseAllowedClients('10.0.0/8')).toThrow(/not an IPv4 address or CIDR block/)
+    expect(() => parseAllowedClients('10.0.0.0/abc')).toThrow(DaMcpError)
+  })
+
+  it('answers 403 to a client outside the list before the token is checked, and serves a listed one', async () => {
+    for (const [list, status] of [['10.0.0.0/8', 403], ['127.0.0.1', 200]] as const) {
+      const handle = await startHttpServer({
+        port: await freePort(),
+        host: '127.0.0.1',
+        token: TOKEN,
+        createServer: createEchoServer,
+        allowedClients: parseAllowedClients(list)!,
+      })
+      handles.push(handle)
+      const res = await fetch(`${handle.url}/mcp`, { method: 'POST', headers: MCP_POST_HEADERS, body: INITIALIZE_REQUEST })
+      expect(res.status).toBe(status)
+    }
   })
 })
 
