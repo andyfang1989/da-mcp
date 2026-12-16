@@ -26,7 +26,16 @@
 import { z } from 'zod'
 import { defineTool } from './types.js'
 import { DaMcpError } from '../errors.js'
-import { focusWindow, resolveWindow } from '../window/index.js'
+import { focusWindow, resolveWindow, type WindowInfo } from '../window/index.js'
+
+/**
+ * Windows found by title, so a repeat focus skips the window list (a PowerShell
+ * call on Windows, 300–800 ms; agents re-focus the same window before most
+ * steps). A window keeps its handle for as long as it is open, so the handle
+ * found for a title stays right. When the window closes, focusing its handle
+ * fails, the entry is dropped and the title is looked up again.
+ */
+const focusedByTitle = new Map<string, WindowInfo>()
 
 const schema = z
   .object({
@@ -54,6 +63,18 @@ export const daWindowFocus = defineTool({
     '`osascript`; Windows uses PowerShell + Win32 SetForegroundWindow.',
   inputSchema: schema,
   handler: async (input) => {
+    const key =
+      input.hwnd === undefined && input.title !== undefined
+        ? `${input.title.toLowerCase()}|${String(input.pid ?? '')}`
+        : undefined
+    const known = key !== undefined ? focusedByTitle.get(key) : undefined
+    if (key !== undefined && known !== undefined) {
+      try {
+        return focusWindow(known.hwnd, known.title, known.pid, input.bringToTop)
+      } catch {
+        focusedByTitle.delete(key)
+      }
+    }
     const target = resolveWindow({
       ...(input.hwnd !== undefined && { hwnd: input.hwnd }),
       ...(input.title !== undefined && { title: input.title }),
@@ -66,6 +87,7 @@ export const daWindowFocus = defineTool({
           `title=${JSON.stringify(input.title)}, pid=${String(input.pid)})`,
       )
     }
+    if (key !== undefined) focusedByTitle.set(key, target)
     return await focusWindow(
       target.hwnd,
       target.title,
