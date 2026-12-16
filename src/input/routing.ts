@@ -43,12 +43,21 @@ export function isMockMode(): boolean {
   return getConfig().testMode === 'mock'
 }
 
+/** What one run of an input CLI produced: its exit status and what it printed. */
+export interface ToolRun {
+  readonly status: number | null
+  readonly stdout: string
+}
+
 /**
- * Run a CLI binary with shell:false.
- * Throws DaMcpError('NATIVE_MISSING') on ENOENT, 'NATIVE_FAILED' on non-zero exit.
+ * Run a CLI binary (xdotool / ydotool / wtype) with shell:false. The one place
+ * input code spawns a tool: callers that read output (getmouselocation) and
+ * callers that only act (click, type, key) share it.
+ * Throws DaMcpError('NATIVE_MISSING') on ENOENT, 'NATIVE_FAILED' when the
+ * binary cannot start; otherwise returns the exit status and stdout.
  */
-export function runCli(command: string, argv: readonly string[]): void {
-  const result = spawnSync(command, argv, { shell: false, stdio: 'ignore' })
+export function runCli(command: string, argv: readonly string[]): ToolRun {
+  const result = spawnSync(command, argv, { shell: false, stdio: ['ignore', 'pipe', 'pipe'] })
   if (result.error !== null && result.error !== undefined) {
     const err = result.error as NodeJS.ErrnoException
     if (err.code === 'ENOENT') {
@@ -56,12 +65,7 @@ export function runCli(command: string, argv: readonly string[]): void {
     }
     throw new DaMcpError('NATIVE_FAILED', `${command} failed to start`, err)
   }
-  if (result.status !== 0) {
-    throw new DaMcpError(
-      'NATIVE_FAILED',
-      `${command} exited with status ${String(result.status)}`,
-    )
-  }
+  return { status: result.status, stdout: result.stdout?.toString('utf8') ?? '' }
 }
 
 /** The supported subset of (os, display) for input routing. */

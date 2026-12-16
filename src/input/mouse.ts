@@ -13,7 +13,6 @@
  * every public entry point; in DA_MCP_TEST_MODE=mock the native call is
  * skipped via isMockMode().
  */
-import { spawnSync } from 'node:child_process'
 import { detectPlatform } from '../platform/detect.js'
 import { DaMcpError } from '../errors.js'
 import type { MouseButton } from '../platform/types.js'
@@ -166,30 +165,19 @@ export function parseShellLocation(stdout: string): { x: number; y: number } {
 }
 
 /**
- * Spawn a CLI binary with shell:false and capture stdout. Returns the
- * parsed X/Y. Throws DaMcpError('NATIVE_MISSING') on ENOENT, 'NATIVE_FAILED'
- * on non-zero exit or when stdout cannot be parsed.
+ * Run `command` through runCli and parse the X/Y it prints. Throws
+ * DaMcpError('NATIVE_MISSING') on ENOENT, 'NATIVE_FAILED' on non-zero exit or
+ * when stdout cannot be parsed.
  */
 export function readShellLocation(command: string, argv: readonly string[]): { x: number; y: number } {
-  const result = spawnSync(command, argv, {
-    shell: false,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  })
-  if (result.error !== null && result.error !== undefined) {
-    const err = result.error as NodeJS.ErrnoException
-    if (err.code === 'ENOENT') {
-      throw new DaMcpError('NATIVE_MISSING', `${command} not found on PATH`)
-    }
-    throw new DaMcpError('NATIVE_FAILED', `${command} failed to start`, err)
-  }
-  if (result.status !== 0) {
+  const run = runCli(command, argv)
+  if (run.status !== 0) {
     throw new DaMcpError(
       'NATIVE_FAILED',
-      `${command} ${argv.join(' ')} exited with status ${String(result.status)}`,
+      `${command} ${argv.join(' ')} exited with status ${String(run.status)}`,
     )
   }
-  const stdout = result.stdout.toString('utf8')
-  return parseShellLocation(stdout)
+  return parseShellLocation(run.stdout)
 }
 
 /** Return current cursor position as integer screen coords. */
