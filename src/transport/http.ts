@@ -19,6 +19,7 @@ import { createServer } from 'node:http'
 import { createMcpHandler, type McpServer } from '@modelcontextprotocol/server'
 import { verifyToken } from '../auth/index.js'
 import { DaMcpError } from '../errors.js'
+import { isClientAllowed, type ClientNetwork } from './clients.js'
 
 export interface HttpServerOptions {
   /** TCP port to bind (use 0 to get a kernel-assigned port, useful in tests). */
@@ -29,6 +30,8 @@ export interface HttpServerOptions {
   token: string
   /** Factory that returns a fresh McpServer instance per HTTP request. */
   createServer: () => McpServer
+  /** Client networks allowed to connect (DA_MCP_ALLOWED_CLIENTS). Omitted = any client. */
+  allowedClients?: readonly ClientNetwork[]
 }
 
 export interface HttpServerHandle {
@@ -56,6 +59,12 @@ const LOOPBACK_HINT =
   'da-mcp: bound to loopback — remote clients on the LAN cannot reach this. ' +
   'Set DA_MCP_HTTP_HOST=0.0.0.0 (default) to listen on all interfaces.'
 
+function forbidden(res: ServerResponse): void {
+  res.statusCode = 403
+  res.setHeader('content-type', 'application/json')
+  res.end(JSON.stringify({ error: 'forbidden' }))
+}
+
 function unauthorized(res: ServerResponse): void {
   res.statusCode = 401
   res.setHeader('content-type', 'application/json')
@@ -74,6 +83,11 @@ export async function startHttpServer(opts: HttpServerOptions): Promise<HttpServ
   const handler = createMcpHandler(() => opts.createServer())
   const server = createServer(async (req, res) => {
     try {
+      // Checked before the token: a client outside the list is refused even with a leaked URL.
+      if (opts.allowedClients !== undefined && !isClientAllowed(req.socket.remoteAddress, opts.allowedClients)) {
+        forbidden(res)
+        return
+      }
       if (req.url === undefined) {
         unauthorized(res)
         return

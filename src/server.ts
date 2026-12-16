@@ -254,7 +254,8 @@ export function runHttpServer(): Promise<void> {
     }
   })()
   return import('./transport/index.js')
-    .then(async ({ startHttpServer }) => {
+    .then(async ({ startHttpServer, parseAllowedClients }) => {
+      const allowedClients = parseAllowedClients(cfg.allowedClients)
       const { loadOrCreateToken } = await import('./auth/index.js')
       const token = await loadOrCreateToken(
         cfg.tokenPath.length > 0 ? cfg.tokenPath : undefined,
@@ -264,6 +265,7 @@ export function runHttpServer(): Promise<void> {
         host: cfg.httpHost,
         token,
         createServer: createMcpServer,
+        ...(allowedClients !== null ? { allowedClients } : {}),
       })
       getLogger().info('da-mcp http server started', {
         component: 'server',

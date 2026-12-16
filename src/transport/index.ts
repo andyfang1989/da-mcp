@@ -8,3 +8,4 @@ export {
   type HttpServerOptions,
   isLoopbackHost,
 } from './http.js'
+export { parseAllowedClients, isClientAllowed, type ClientNetwork } from './clients.js'
